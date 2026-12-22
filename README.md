@@ -1,5 +1,7 @@
 # EAS Bridge
 
+> **Alpha branch — v0.1.0-alpha1 pre-release.** This is the testing line. Stable releases live on `main`; alpha builds land here first and are published as GitHub pre-releases.
+
 Emergency alerts + graphic overlays for a home **Threadfin → Jellyfin** live TV setup.
 
 Every channel gets taken over when a real emergency alert is issued for your
