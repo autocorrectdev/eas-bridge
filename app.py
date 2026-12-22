@@ -321,7 +321,12 @@ def ensure_sounds():
     for name, cmd in jobs.items():
         p = os.path.join(SOUNDS_DIR, name)
         if not os.path.exists(p):
-            subprocess.run(cmd + [p], capture_output=True, timeout=60)
+            try:
+                subprocess.run(cmd + [p], capture_output=True, timeout=60)
+            except (FileNotFoundError, OSError):
+                print("!! ffmpeg not found — built-in sounds skipped. "
+                      "Install it:  sudo apt install ffmpeg", flush=True)
+                return
 
 class Assets:
     """Renders everything the stream layer needs for the primary alert:
@@ -989,6 +994,12 @@ Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own reco
         self.send_error(404)
 
 def main():
+    import shutil
+    if not shutil.which("ffmpeg"):
+        print("!! WARNING: ffmpeg is not installed. The web UI will run, but "
+              "sounds, overlays and hijack video need ffmpeg.\n"
+              "   Install it with:  sudo apt install ffmpeg python3-pil fonts-dejavu-core",
+              flush=True)
     ensure_sounds()
     fetch_channels()
     threading.Thread(target=poller_loop, daemon=True).start()
