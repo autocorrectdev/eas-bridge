@@ -1,0 +1,12 @@
+services:
+  eas-bridge:
+    build: .
+    container_name: eas-bridge
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    volumes:
+      - ./data:/app/data
+    # Threadfin must be reachable from this container — use its LAN IP
+    # in Settings, or add:  extra_hosts: ["host.docker.internal:host-gateway"]
+    # and point Threadfin at http://host.docker.internal:34400
