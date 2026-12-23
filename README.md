@@ -1,14 +1,12 @@
 # EAS Bridge
 
-> **Alpha branch — v0.1.0-alpha1 pre-release.** This is the testing line. Stable releases live on `main`; alpha builds land here first and are published as GitHub pre-releases.
-
 **Emergency alerts for your home TV.** When a real emergency alert is issued
 for your area, every live channel in Jellyfin is taken over by the alert —
 then returns to exactly the channel each viewer was watching. The server
 owner can also push their own alerts (*“server going down in 10 minutes”*)
 from a web page, with their own sounds.
 
-![EAS Bridge hijack screen — server maintenance alert](docs/images/hijack-server-down.png)
+![EAS Bridge hijack screen — a Required Weekly Test, mid-scroll](docs/images/hijack-test.png)
 
 Built for a **Threadfin → Jellyfin** live TV setup. One Python file, no
 dependencies beyond ffmpeg. Configured entirely from a web page.
@@ -25,9 +23,29 @@ dependencies beyond ffmpeg. Configured entirely from a web page.
 - 🎛️ **You decide what each alert does.** Rules map alerts to a scrolling
   **crawl**, a banner **overlay**, or a full-screen **hijack**. Event rules
   beat severity rules beat the default — all editable on the Settings page.
-- 🔊 **Your sounds.** Upload any `.wav` / `.mp3` / `.m4a` / `.ogg`, preview
-  it in the browser, and assign a different sound per alert kind. Hijack
-  audio is *your sound → short pause → the alert read aloud (TTS)*.
+- 🔊 **Your sounds, in real EAS order.** Upload any `.wav` / `.mp3` /
+  `.m4a` / `.ogg`, preview it in the browser, and assign a **starting tone**
+  and an **ending tone** per alert kind. Hijack audio is *starting tone →
+  short pause → the alert read aloud (TTS) → ending tone*. Built-ins
+  include the classic two-tone attention signal plus synthesized **SAME
+  header bursts** (`same.wav`) and the **end-of-message sign-off**
+  (`eom.wav`) a real EAS encoder sends.
+- 🖥️ **Looks like a real EAS page.** The hijack screen is styled on an
+  actual encoder page — black `EMERGENCY ALERT SYSTEM` header band, the
+  event name, the message **scrolling up the page** while it's read aloud,
+  and a footer band naming who issued it.
+- ⚡ **Instant issue.** Issuing an alert never waits on a render: channels
+  get the crawl immediately and cut to the full-screen video the moment
+  it's ready.
+- 🎬 **Your own videos.** Upload a video and broadcast it to every channel
+  instead of the generated page — recorded announcements, station IDs,
+  anything pre-made.
+- ☝️ **Run once.** Per-alert option: each viewer sees the alert one full
+  time, then gets their channel back (new viewers still get it). The
+  built-in test alert works this way.
+- 🔄 **Automatic updates.** Like Media Watchtower: EAS Bridge checks its
+  GitHub channel (stable or alpha, your pick) on a schedule and updates
+  itself in place — config, sounds and videos are never touched.
 - 📣 **Owner alerts.** One-tap templates on the dashboard — server going
   down, back online, restarting, household announcement, movie night,
   outage — plus a manual form for anything else.
@@ -41,7 +59,7 @@ dependencies beyond ffmpeg. Configured entirely from a web page.
 |---|---|---|
 | **Crawl** | Scrolling text bar over the picture, channel audio continues, alert sound mixed in once | Watches, advisories, minor alerts |
 | **Overlay** | Crawl + full-width colour banner across the top | Moderate alerts, owner notices |
-| **Hijack** | Full-screen alert video (sound + spoken alert + details) on *every* channel, looping until the alert ends | Warnings (tornado, flash flood, severe thunderstorm), server-down |
+| **Hijack** | Full-screen EAS page (tones + spoken alert + scrolling details) on *every* channel until the alert ends — or exactly once per viewer with **Run once** | Warnings (tornado, flash flood, severe thunderstorm), server-down, tests |
 
 Colours follow the broadcast standard: **red** warning · **orange** severe
 warning · **yellow** watch · **blue** advisory · **purple** test.
@@ -103,13 +121,16 @@ Everything lives on the web UI (and in `data/config.json`):
 
 - **Dashboard** — current mode, active alerts, hijack video preview,
   one-tap owner alerts, test buttons, activity log
-- **Settings** — Threadfin URL, location + SAME codes, poll interval,
-  what each severity does, event rules (`Tornado Warning=hijack`, one per
-  line), encoder (libx264 / NVENC), crawl speed and position, TTS on/off
-- **Sounds** — built-in attention tone / chime / beep, upload your own,
-  assign per alert kind, volume and max intro length
+- **Settings** — server name (used in test alerts and on the alert page),
+  Threadfin URL, location + SAME codes, poll interval, what each severity
+  does, event rules (`Tornado Warning=hijack`, one per line), encoder
+  (libx264 / NVENC), crawl speed and position, TTS on/off and voice,
+  automatic updates (channel + interval)
+- **Sounds & Videos** — built-in tones (attention / chime / beep / SAME /
+  EOM), upload your own sounds and broadcast videos, assign starting and
+  ending tones per alert kind, volume and max intro length
 - **Manual alert** — start from a template or write your own: wording,
-  action, duration, sound, read-aloud
+  action, duration, sound, read-aloud, broadcast video, run-once
 - **History** — every alert seen, issued and activated
 
 Templates are plain entries in `data/config.json` — add your own
@@ -117,7 +138,7 @@ Templates are plain entries in `data/config.json` — add your own
 
 ## Branches & releases
 
-- **`main`** — stable line. Current: v0.1.0.
+- **`main`** — stable line. Current: v0.2.0.
 - **`alpha`** — testing line. New builds land here first and are published
   as GitHub **pre-releases** (starting with
   [v0.1.0-alpha1](https://github.com/autocorrectdev/eas-bridge/releases/tag/v0.1.0-alpha1)).
