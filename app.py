@@ -116,6 +116,9 @@ class State:
         self.channels_fetched = None
         self.started = now_iso()
         self.log_lines = []
+        self.video_key = None      # primary_key whose hijack video is rendered
+        self.update_available = None
+        self.last_update_check = None
 
     def note(self, msg):
         line = f"{datetime.now().strftime('%H:%M:%S')}  {msg}"
@@ -266,14 +269,36 @@ SOUNDS_DIR = os.path.join(DATA, "sounds")
 os.makedirs(SOUNDS_DIR, exist_ok=True)
 SOUND_EXTS = (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac")
 
+BUILTIN_SOUNDS = ("attention.wav", "chime.wav", "beep.wav", "same.wav", "eom.wav")
+
 def list_sounds():
     out = []
     for name in sorted(os.listdir(SOUNDS_DIR)):
         if name.lower().endswith(SOUND_EXTS):
             p = os.path.join(SOUNDS_DIR, name)
             out.append({"name": name, "size": os.path.getsize(p),
-                        "builtin": name in ("attention.wav", "chime.wav", "beep.wav")})
+                        "builtin": name in BUILTIN_SOUNDS})
     return out
+
+# ---------------------------------------------------------------- videos
+MEDIA_DIR = os.path.join(DATA, "media")
+os.makedirs(MEDIA_DIR, exist_ok=True)
+VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".m4v", ".ts")
+
+def list_videos():
+    out = []
+    for name in sorted(os.listdir(MEDIA_DIR)):
+        if name.lower().endswith(VIDEO_EXTS):
+            p = os.path.join(MEDIA_DIR, name)
+            out.append({"name": name, "size": os.path.getsize(p)})
+    return out
+
+def video_path(name):
+    if not name:
+        return None
+    name = os.path.basename(name)
+    p = os.path.join(MEDIA_DIR, name)
+    return p if os.path.exists(p) else None
 
 def sound_path(name):
     if not name:
@@ -317,6 +342,19 @@ def ensure_sounds():
             "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=44100",
             "-filter_complex", "volume=0.5,atrim=0:0.9,afade=t=out:st=0.7:d=0.2",
             "-t", "0.9"],
+        # SAME digital header bursts (1562.5/2083.3 Hz FSK, like a real EAS
+        # encoder sends before the attention tone): 3 bursts of 1s.
+        "same.wav": ["ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i",
+            "aevalsrc=sin(2*PI*(if(lt(mod(t\\,0.003846)\\,0.001923)\\,1562.5\\,2083.3))*t)"
+            "*if(lt(mod(t\\,1.5)\\,1.0)\\,0.55\\,0):s=44100",
+            "-t", "4.0"],
+        # End-of-message: 3 short SAME bursts, the classic EAS sign-off.
+        "eom.wav": ["ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i",
+            "aevalsrc=sin(2*PI*(if(lt(mod(t\\,0.003846)\\,0.001923)\\,1562.5\\,2083.3))*t)"
+            "*if(lt(mod(t\\,0.45)\\,0.3)\\,0.55\\,0):s=44100",
+            "-t", "1.35"],
     }
     for name, cmd in jobs.items():
         p = os.path.join(SOUNDS_DIR, name)
@@ -330,11 +368,18 @@ def ensure_sounds():
 
 class Assets:
     """Renders everything the stream layer needs for the primary alert:
-    crawl.txt (drawtext reload), overlay.png (top banner), alert.mp4/.ts
-    (full-screen hijack video with optional flite TTS)."""
+    crawl.txt (drawtext reload) and overlay.png (top banner) are written
+    immediately; the full-screen hijack video renders in a background
+    thread so issuing an alert never blocks. While it renders, channels
+    show the crawl; the moment it's ready they cut to the video."""
+
+    _vlock = threading.Lock()
+    _vbuilding = False
+    _vpending = None
 
     @staticmethod
     def clear():
+        STATE.video_key = None
         for name in ("crawl.txt", "alert.mp4", "alert.ts"):
             try: os.remove(os.path.join(CUR, name))
             except OSError: pass
@@ -358,7 +403,34 @@ class Assets:
         sp = resolve_sound(alert)
         alert["sound_file"] = os.path.basename(sp) if sp else None
         Assets.overlay_png(alert, color, w, h)
-        Assets.alert_video(alert, color, w, h)
+        if alert.get("action") == "hijack":
+            key = f"{alert['id']}|{alert['action']}|{alert.get('headline','')}"
+            with Assets._vlock:
+                Assets._vpending = (alert, color, w, h, key)
+                if not Assets._vbuilding:
+                    Assets._vbuilding = True
+                    threading.Thread(target=Assets._video_loop, daemon=True).start()
+
+    @staticmethod
+    def _video_loop():
+        while True:
+            with Assets._vlock:
+                job, Assets._vpending = Assets._vpending, None
+                if job is None:
+                    Assets._vbuilding = False
+                    return
+            alert, color, w, h, key = job
+            ok = False
+            try:
+                if alert.get("video") and video_path(alert["video"]):
+                    ok = Assets.alert_video_uploaded(alert, color, w, h)
+                if not ok:
+                    ok = Assets.alert_video(alert, color, w, h)
+            except Exception as e:
+                STATE.note(f"alert video build error: {e}")
+            if ok:
+                STATE.video_key = key
+                STATE.note("alert video ready — channels cut to full-screen")
 
     @staticmethod
     def overlay_png(alert, color, w, h):
@@ -381,12 +453,15 @@ class Assets:
 
     @staticmethod
     def alert_audio(alert, speech):
-        """Hijack audio track: [owner's sound] + 0.5s gap + [TTS reading].
-        Either part can be off/absent; falls back to silence."""
+        """Hijack audio track, in real EAS order: [starting tone] + gap +
+        [the message read aloud] + gap + [ending tone]. The starting tone
+        is the alert's assigned sound; the ending tone is the Sounds-page
+        'end' assignment (built-in eom.wav = the classic sign-off bursts).
+        Any part can be off/absent; falls back to silence."""
         assign = CFG.get("sounds_assign", {})
         vol = float(assign.get("sound_volume", 0.9))
         max_intro = float(assign.get("max_intro_sec", 15))
-        parts, tmp = [], []
+        parts = []
         sp = resolve_sound(alert)
         if sp:
             intro = os.path.join(CUR, "_intro.wav")
@@ -394,15 +469,25 @@ class Assets:
                             "-ar", "44100", "-ac", "2", "-t", str(max_intro),
                             "-af", f"volume={vol}", intro],
                            capture_output=True, timeout=60)
-            if os.path.exists(intro): parts.append(intro); tmp.append(intro)
+            if os.path.exists(intro): parts.append(intro)
         use_tts = alert.get("tts", CFG["presentation"].get("hijack_tts", True))
         if use_tts and speech:
+            voice = CFG["presentation"].get("tts_voice", "rms")
+            if voice not in ("kal", "kal16", "awb", "rms", "slt"):
+                voice = "kal"
             tts = os.path.join(CUR, "_tts.wav")
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
-                            "-i", f"flite=text='{speech}':voice=slt",
+                            "-i", f"flite=text='{speech}':voice={voice}",
                             "-ar", "44100", "-ac", "2", tts],
                            capture_output=True, timeout=120)
-            if os.path.exists(tts): parts.append(tts); tmp.append(tts)
+            if os.path.exists(tts): parts.append(tts)
+        ep = sound_path(assign.get("end"))
+        if ep:
+            end = os.path.join(CUR, "_end.wav")
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", ep,
+                            "-ar", "44100", "-ac", "2", "-af", f"volume={vol}", end],
+                           capture_output=True, timeout=60)
+            if os.path.exists(end): parts.append(end)
         out = os.path.join(CUR, "alert_audio.wav")
         if not parts:
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
@@ -413,13 +498,16 @@ class Assets:
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", parts[0], out],
                            capture_output=True, timeout=60)
             return out
-        # concat demuxer: sound, then a short silence gap, then the TTS
+        # concat demuxer with a short silence gap between every part
         gap = os.path.join(CUR, "_gap.wav")
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
                         "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.5", gap],
                        capture_output=True, timeout=60)
         lst = os.path.join(CUR, "_concat.txt")
-        seq = [parts[0], gap] + parts[1:]
+        seq = []
+        for i, p in enumerate(parts):
+            if i: seq.append(gap)
+            seq.append(p)
         with open(lst, "w") as f:
             for p in seq: f.write(f"file '{p}'\n")
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
@@ -429,32 +517,68 @@ class Assets:
 
     @staticmethod
     def alert_video(alert, color, w, h):
-        pres = CFG["presentation"]
+        """The full-screen page, styled on a real EAS encoder page: solid
+        severity colour, black header band (EMERGENCY ALERT SYSTEM + the
+        event), the message text SCROLLING UP the page while it's read
+        aloud, and a black footer band with who issued it. Header/footer
+        are drawn after the body so the scroll passes underneath them."""
         hexcol = color.replace("#", "0x")
         body = os.path.join(CUR, "crawl_display.txt")
-        vf = (
-            f"drawbox=x=0:y=0:w=iw:h=ih:color={hexcol}:t=fill,"
-            f"drawbox=x=0:y=0:w=iw:h={max(70, h//7)}:color=black@0.35:t=fill,"
-            f"drawtext=fontfile={FONT_BOLD}:text='{(alert.get('event') or 'EMERGENCY ALERT').upper().replace(chr(39),'')}':"
-            f"fontsize={max(30, h//16)}:fontcolor=white:x=(w-text_w)/2:y={max(18, h//28)},"
-            f"drawtext=fontfile={FONT}:textfile={body}:fontsize={max(19, h//30)}:"
-            f"fontcolor=white:line_spacing=10:x=40:y={max(110, h//5)}"
-        )
+        with open(body) as f:
+            lines = f.read().splitlines()
         speech = re.sub(r"\s+", " ", (
             f"{alert.get('event')}. {alert.get('headline','')} "
             f"{alert.get('instruction','') or alert.get('description','')[:500]}"))[:900]
         speech = speech.replace("'", "").replace('"', "")
-        mp4 = os.path.join(CUR, "alert.mp4")
         audio = Assets.alert_audio(alert, speech)
+        dur = 30.0
+        try:
+            pr = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                 "format=duration", "-of", "csv=p=0", audio],
+                                capture_output=True, text=True, timeout=30)
+            dur = max(6.0, min(60.0, float(pr.stdout.strip())))
+        except Exception:
+            pass
+        fs = max(24, h // 24)                     # body font size (30 @720p)
+        line_h = fs + 12
+        text_h = max(1, len(lines)) * line_h
+        body_top, body_bot = int(h * 0.27), h - int(h * 0.155)
+        travel = (body_bot - body_top) + text_h
+        speed = max(22.0, min(90.0, travel / max(dur - 2.0, 4.0)))
+        clean = lambda s: (s or "").replace("'", "").replace(":", " -").replace("\\", "")
+        event = clean((alert.get("event") or "EMERGENCY ALERT").upper())
+        sender = clean(alert.get("sender") or "")
+        server = clean(CFG.get("server_name", ""))
+        foot1 = "  •  ".join(x for x in [sender, server] if x)
+        if alert.get("source") == "Test":
+            foot2, foot2col = "THIS IS A TEST", "yellow"
+        else:
+            exp = (alert.get("expires") or "")[:16].replace("T", " ")
+            foot2, foot2col = (f"Effective until {exp} UTC" if exp else ""), "white"
+        vf = (
+            f"drawtext=fontfile={FONT}:textfile={body}:fontsize={fs}:"
+            f"fontcolor=white:line_spacing=12:x=46:"
+            f"y={body_bot}-max(0\\,t-1)*{speed:.1f},"
+            f"drawbox=x=0:y=0:w=iw:h={int(h*0.245)}:color=black:t=fill,"
+            f"drawbox=x=0:y={h-int(h*0.155)}:w=iw:h={int(h*0.155)}:color=black:t=fill,"
+            f"drawtext=fontfile={FONT_BOLD}:text='EMERGENCY ALERT SYSTEM':"
+            f"fontsize={max(34, h//13)}:fontcolor=white:x=(w-text_w)/2:y={int(h*0.035)},"
+            f"drawtext=fontfile={FONT_BOLD}:text='{event}':"
+            f"fontsize={max(26, h//19)}:fontcolor={hexcol}:x=(w-text_w)/2:y={int(h*0.155)},"
+            f"drawtext=fontfile={FONT}:text='{foot1}':"
+            f"fontsize={max(20, h//26)}:fontcolor=white:x=(w-text_w)/2:y={h-int(h*0.125)},"
+            f"drawtext=fontfile={FONT_BOLD}:text='{foot2}':"
+            f"fontsize={max(20, h//26)}:fontcolor={foot2col}:x=(w-text_w)/2:y={h-int(h*0.068)}"
+        )
+        mp4 = os.path.join(CUR, "alert.mp4")
         cmd = ["ffmpeg", "-y", "-v", "error",
                "-f", "lavfi", "-i", f"color=c={hexcol}:s={w}x{h}:r=30:d=60",
                "-i", audio]
         cmd += ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-shortest", "-t", "60", mp4]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
         if r.returncode != 0 or not os.path.exists(mp4):
             STATE.note(f"alert video render failed: {r.stderr.strip()[:300]}")
-            # fallback: plain colour slate, still hijackable
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
                             "-i", f"color=c={hexcol}:s={w}x{h}:r=30:d=30",
                             "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
@@ -465,6 +589,42 @@ class Assets:
                             "-c", "copy", "-f", "mpegts", os.path.join(CUR, "alert.ts")],
                            capture_output=True, timeout=60)
             STATE.note("alert video rendered (alert.mp4 / alert.ts)")
+            return True
+        return False
+
+    @staticmethod
+    def alert_video_uploaded(alert, color, w, h):
+        """Owner-supplied broadcast video: normalise the uploaded file to
+        the alert slot (1280x720, padded, 30fps, AAC; silence if the file
+        has no audio track) instead of generating the EAS page."""
+        src = video_path(alert.get("video"))
+        if not src:
+            return False
+        has_audio = False
+        try:
+            pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
+                                 "-show_entries", "stream=index", "-of", "csv=p=0", src],
+                                capture_output=True, text=True, timeout=30)
+            has_audio = bool(pr.stdout.strip())
+        except Exception:
+            pass
+        mp4 = os.path.join(CUR, "alert.mp4")
+        vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+              f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30")
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", src]
+        if not has_audio:
+            cmd += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+        cmd += ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-shortest", mp4]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if r.returncode != 0 or not os.path.exists(mp4):
+            STATE.note(f"uploaded video convert failed: {r.stderr.strip()[:300]}")
+            return False
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", mp4,
+                        "-c", "copy", "-f", "mpegts", os.path.join(CUR, "alert.ts")],
+                       capture_output=True, timeout=60)
+        STATE.note(f"broadcast video ready: {alert.get('video')}")
+        return True
 
 # ---------------------------------------------------------------- threadfin / proxy
 def fetch_channels(force=False):
@@ -510,9 +670,12 @@ class Source:
             req = urllib.request.Request(chan_url, headers={"User-Agent": "EASBridge/0.1"})
             self.stream = urllib.request.urlopen(req, timeout=20)
         elif mode == "hijack":
+            # no -stream_loop: one full play, then the source ends and the
+            # stream loop decides what follows (loop it, or — for run-once
+            # alerts — send this viewer back to their programme).
             mp4 = os.path.join(CUR, "alert.mp4")
             self.proc = subprocess.Popen(
-                ["ffmpeg", "-v", "error", "-re", "-stream_loop", "-1", "-i", mp4,
+                ["ffmpeg", "-v", "error", "-re", "-i", mp4,
                  "-c", "copy", "-f", "mpegts", "pipe:1"],
                 stdout=subprocess.PIPE)
             self.stream = self.proc.stdout
@@ -573,6 +736,9 @@ class Source:
 def effective_mode():
     p = STATE.primary
     if p:
+        # hijack video still rendering -> crawl carries the alert meanwhile
+        if p["action"] == "hijack" and STATE.video_key != STATE.primary_key:
+            return "crawl"
         return p["action"]
     if CFG["presentation"].get("bug_enabled"):
         return "overlay"
@@ -602,7 +768,7 @@ def page(title, body):
 <title>{html.escape(title)} — EAS Bridge</title><style>{CSS}</style></head>
 <body><header><b>📡 EAS Bridge</b><nav>
 <a href="/">Dashboard</a><a href="/settings">Settings</a>
-<a href="/sounds">Sounds</a>
+<a href="/sounds">Sounds &amp; Videos</a>
 <a href="/manual">Manual alert</a><a href="/history">History</a>
 <a href="/playlist.m3u">Playlist (give this to Jellyfin)</a>
 </nav></header><main>{body}</main></body></html>"""
@@ -623,6 +789,98 @@ def alert_card(a, with_actions=False):
 · until {html.escape(a.get('expires') or '—')} · areas: {html.escape(a.get('area') or '')}</small>
 <pre>{html.escape((a.get('description') or '')[:900])}</pre>
 <pre><b>{html.escape(a.get('instruction') or '')}</b></pre>{sup}</div>"""
+
+def make_test_alert():
+    """The one-tap test: a Required Weekly Test written for THIS server —
+    the name comes from Settings (server_name), the area from Location.
+    Runs once per viewer, then hands the channel back."""
+    server = CFG.get("server_name", "Home Server")
+    area = CFG["location"].get("name", "this area")
+    return {"event": "Required Weekly Test",
+            "headline": f"This is a test of the {server} Emergency Alert System. This is only a test.",
+            "description": (f"The {server} has issued a Required Weekly Test for the "
+                            f"following area: {area}. This is a test of the Emergency "
+                            "Alert System. If this had been an actual emergency, the attention signal "
+                            "you just heard would have been followed by official information, news, "
+                            "or instructions. This test is conducted to make sure the alert system "
+                            "that serves this household is working properly, so that in a real "
+                            "emergency — severe weather, a public safety warning, or any urgent "
+                            "message carried on these channels — the alert would reach every "
+                            "television in the home. No action is required."),
+            "instruction": ("No action is required. This is only a test. Please do not call "
+                            "emergency services to ask about this test. If this had been an "
+                            "actual emergency, this message would have contained instructions "
+                            f"for keeping you and your family safe. This concludes this test of "
+                            f"the {server} Emergency Alert System."),
+            "severity": "Severe", "sender": server, "run_once": True}
+
+# ---------------------------------------------------------------- updates
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_SLUG = "autocorrectdev/eas-bridge"
+try:
+    APP_VERSION = open(os.path.join(APP_DIR, "VERSION")).read().strip()
+except OSError:
+    APP_VERSION = "?"
+
+def _git(*args):
+    return subprocess.run(["git", "-C", APP_DIR] + list(args),
+                          capture_output=True, text=True, timeout=120)
+
+def check_update(apply=False):
+    """Media-Watchtower-style self-update: compare this install's git HEAD
+    with the chosen channel branch on GitHub (stable = main, alpha =
+    alpha). With apply=True and a clean tree, fast-forward pull and
+    re-exec so the new code takes over without a reinstall. The owner's
+    data/ (config, sounds, videos) is untracked and never touched."""
+    upd = CFG.get("updates", {})
+    branch = "alpha" if upd.get("channel") == "alpha" else "main"
+    STATE.last_update_check = now_iso()
+    try:
+        local = _git("rev-parse", "HEAD").stdout.strip()
+    except Exception:
+        local = ""
+    if not local:
+        STATE.note("update check: this install is not a git checkout — updates unavailable")
+        return False
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{REPO_SLUG}/git/ref/heads/{branch}",
+            headers={"User-Agent": f"EASBridge/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            remote = json.loads(r.read())["object"]["sha"]
+    except Exception as e:
+        STATE.note(f"update check failed: {e}")
+        return False
+    if remote == local:
+        STATE.update_available = None
+        STATE.note(f"updates: up to date on {branch} ({APP_VERSION})")
+        return False
+    STATE.update_available = {"branch": branch, "local": local[:8], "remote": remote[:8]}
+    STATE.note(f"updates: new version available on {branch} ({local[:8]} -> {remote[:8]})")
+    if not apply:
+        return True
+    if _git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+        STATE.note("update NOT applied: local code files were edited by hand. "
+                   "Run 'git pull' in the eas-bridge folder to resolve.")
+        return True
+    r = _git("pull", "--ff-only", "origin", branch)
+    if r.returncode != 0:
+        STATE.note(f"update pull failed: {r.stderr.strip()[:200]}")
+        return True
+    STATE.note("update installed — restarting EAS Bridge on the new code")
+    threading.Timer(1.0, lambda: os.execv(sys.executable,
+                    [sys.executable, os.path.abspath(__file__)])).start()
+    return True
+
+def updater_loop():
+    time.sleep(90)
+    while True:
+        upd = CFG.get("updates", {})
+        try:
+            check_update(apply=bool(upd.get("enabled", True)))
+        except Exception as e:
+            STATE.note(f"updater error: {e}")
+        time.sleep(max(1, int(upd.get("interval_hours", 24))) * 3600)
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -664,29 +922,40 @@ class Handler(BaseHTTPRequestHandler):
         STATE.refresh_primary()
         return self.redirect("/")
 
-    def sound_upload(self):
+    def _multipart_file(self):
         """Minimal multipart/form-data parser for the one file field."""
         ctype = self.headers.get("Content-Type", "")
         m = re.search(r"boundary=(.+)$", ctype)
         n = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(n)
         if not m:
-            return self.redirect("/sounds")
+            return None, None
         boundary = ("--" + m.group(1).strip()).encode()
-        filename, data = None, None
         for part in raw.split(boundary):
             if b"filename=" not in part: continue
             head, _, body = part.partition(b"\r\n\r\n")
             fm = re.search(rb'filename="([^"]+)"', head)
             if not fm: continue
             filename = os.path.basename(fm.group(1).decode("utf-8", "replace"))
-            data = body.rsplit(b"\r\n", 1)[0]
-            break
+            return filename, body.rsplit(b"\r\n", 1)[0]
+        return None, None
+
+    def sound_upload(self):
+        filename, data = self._multipart_file()
         if filename and data and filename.lower().endswith(SOUND_EXTS):
             safe = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
             with open(os.path.join(SOUNDS_DIR, safe), "wb") as f:
                 f.write(data)
             STATE.note(f"sound uploaded: {safe} ({len(data)//1024} KB)")
+        return self.redirect("/sounds")
+
+    def video_upload(self):
+        filename, data = self._multipart_file()
+        if filename and data and filename.lower().endswith(VIDEO_EXTS):
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
+            with open(os.path.join(MEDIA_DIR, safe), "wb") as f:
+                f.write(data)
+            STATE.note(f"broadcast video uploaded: {safe} ({len(data)//1048576} MB)")
         return self.redirect("/sounds")
 
     # ---------------------------------------------------------- GET
@@ -695,6 +964,17 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/": return self.dashboard()
         if u.path == "/settings": return self.settings_page()
         if u.path == "/sounds": return self.sounds_page()
+        if u.path.startswith("/video-file/"):
+            name = os.path.basename(u.path.split("/video-file/", 1)[1])
+            p = video_path(name)
+            if not p: return self.send_error(404)
+            data = open(p, "rb").read()
+            ct = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+                  ".mkv": "video/x-matroska", ".ts": "video/mp2t"}.get(
+                      os.path.splitext(name)[1].lower(), "video/mp4")
+            self.send_response(200); self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(data))); self.end_headers()
+            self.wfile.write(data); return
         if u.path.startswith("/sound-file/"):
             name = os.path.basename(u.path.split("/sound-file/", 1)[1])
             p = sound_path(name)
@@ -710,7 +990,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"started": STATE.started, "last_poll": STATE.last_poll,
                 "last_poll_error": STATE.last_poll_error, "mode": effective_mode(),
                 "primary": STATE.primary, "active_count": len(STATE.all_active()),
-                "channels": len(STATE.channels)})
+                "channels": len(STATE.channels), "version": APP_VERSION,
+                "server_name": CFG.get("server_name"),
+                "update_available": STATE.update_available,
+                "last_update_check": STATE.last_update_check})
         if u.path == "/alerts.json": return self.send_json(STATE.all_active())
         if u.path == "/playlist.m3u": return self.playlist()
         if u.path.startswith("/stream/"): return self.stream(u.path.split("/")[2])
@@ -737,13 +1020,22 @@ class Handler(BaseHTTPRequestHandler):
             video = f"<div class=card><b>Current overlay banner:</b><br><img src='/assets/overlay.png' style='width:100%;background:#222'></div>"
         cards = "".join(alert_card(a, with_actions=True) for a in active) or "<div class=card>No active alerts. Channels are normal.</div>"
         log = "\n".join(STATE.log_lines[-25:])
+        rendering = ""
+        if primary and primary.get("action") == "hijack" and STATE.video_key != STATE.primary_key:
+            rendering = "<br><small>⏳ Rendering the full-screen alert video — channels are showing the crawl until it's ready, then cut over automatically.</small>"
+        upd = CFG.get("updates", {})
+        upd_line = (f"Version {APP_VERSION} · update channel: {html.escape(upd.get('channel','stable'))}"
+                    + (f" · <b>update available</b> ({STATE.update_available['local']} → {STATE.update_available['remote']})" if STATE.update_available else "")
+                    + (f" · last check {html.escape(str(STATE.last_update_check))}" if STATE.last_update_check else ""))
         body = f"""
-<div class=card><b>Mode right now: {html.escape(mode.upper())}</b><br>
+<div class=card><b>Mode right now: {html.escape(mode.upper())}</b>{rendering}<br>
 <small>Location: {html.escape(CFG['location']['name'])} ({CFG['location']['lat']}, {CFG['location']['lon']})
 · SAME {html.escape(', '.join(CFG['location'].get('same_codes', [])))}
 · Last NWS poll: {html.escape(str(STATE.last_poll))} {('· error: ' + html.escape(STATE.last_poll_error)) if STATE.last_poll_error else ''}
 · Channels loaded: {len(STATE.channels)} · Threadfin: {html.escape(CFG['threadfin']['base_url'])}</small>
+<small>{upd_line}</small>
 <p><form method=post action=/poll style="display:inline"><button>Poll NWS now</button></form>
+<form method=post action=/update_check style="display:inline"><button class=grey>Check for updates</button></form>
 <form method=post action=/test style="display:inline"><input type=hidden name=action value=crawl><button class=grey>Test crawl (3 min)</button></form>
 <form method=post action=/test style="display:inline"><input type=hidden name=action value=hijack><button class=red>Test hijack (3 min)</button></form>
 <form method=post action=/clear style="display:inline"><button class=grey>Clear test/manual</button></form></p></div>
@@ -766,7 +1058,8 @@ Guide/EPG stays on Threadfin XMLTV: <code>{html.escape(CFG['threadfin']['base_ur
         rules = "\n".join(f"{r['match']}={r['action']}" for r in CFG.get("event_rules", []))
         sev_rows = "".join(f"<div><label>{s} severity</label>{sel('sev_'+s, sev.get(s,'crawl'), ['hijack','overlay','crawl','ignore'])}</div>" for s in ["Extreme","Severe","Moderate","Minor","Unknown"])
         body = f"""<form method=post action=/settings><div class=card><h3>Sources</h3>
-<div class=grid><div><label>Threadfin base URL</label><input name=threadfin value="{html.escape(c['threadfin']['base_url'])}"></div>
+<div class=grid><div><label>Server name — used in test alerts and on the alert page (e.g. “Dillards Home Server”)</label><input name=server_name value="{html.escape(c.get('server_name',''))}"></div>
+<div><label>Threadfin base URL</label><input name=threadfin value="{html.escape(c['threadfin']['base_url'])}"></div>
 <div><label>Poll interval (seconds)</label><input name=poll type=number value="{src.get('poll_interval_sec',60)}"></div>
 <div><label><input type=checkbox name=nws {'checked' if src.get('nws_enabled') else ''} style="width:auto"> NWS alerts enabled (api.weather.gov — real CAP feed)</label></div></div></div>
 <div class=card><h3>Location — what counts as “for us”</h3><div class=grid>
@@ -785,8 +1078,16 @@ Guide/EPG stays on Threadfin XMLTV: <code>{html.escape(CFG['threadfin']['base_ur
 <div><label>Crawl position</label>{sel('crawl_position', pres.get('crawl_position','bottom'), ['bottom','top'])}</div>
 <div><label>Always-on bug text (blank = off unless an overlay alert is active)</label><input name=bug_text value="{html.escape(pres.get('bug_text',''))}"></div>
 <div><label><input type=checkbox name=tts {'checked' if pres.get('hijack_tts') else ''} style="width:auto"> Read hijack alerts aloud (TTS)</label></div>
+<div><label>TTS voice (the reader on hijack alerts)</label>{sel('tts_voice', pres.get('tts_voice','rms'), ['rms','kal','kal16','awb','slt'])}</div>
 <div><label><input type=checkbox name=bug {'checked' if pres.get('bug_enabled') else ''} style="width:auto"> Always-on bug enabled</label></div>
-</div><p><button>Save settings</button></p></div></form>"""
+</div></div>
+<div class=card><h3>Automatic updates</h3><div class=grid>
+<div><label><input type=checkbox name=upd_enabled {'checked' if c.get('updates',{}).get('enabled', True) else ''} style="width:auto"> Update automatically when a new version is published</label></div>
+<div><label>Channel</label>{sel('upd_channel', c.get('updates',{}).get('channel','stable'), ['stable','alpha'])}</div>
+<div><label>Check every (hours)</label><input name=upd_hours type=number value="{c.get('updates',{}).get('interval_hours',24)}"></div>
+</div><small>Stable follows the main branch, alpha follows the pre-release line — the same split as Media Watchtower.
+Updates fast-forward the code only; your config, sounds and videos in data/ are never touched. EAS Bridge restarts itself after an update.</small>
+<p><button>Save settings</button></p></div></form>"""
         self.send_html(body, "Settings")
 
     def sounds_page(self):
@@ -802,24 +1103,41 @@ Guide/EPG stays on Threadfin XMLTV: <code>{html.escape(CFG['threadfin']['base_ur
             f"<td><audio controls preload=none src='/sound-file/{html.escape(s['name'])}' style='height:32px'></audio></td>"
             f"<td>{'' if s['builtin'] else '<form method=post action=/sounds/delete><input type=hidden name=name value=' + chr(34) + html.escape(s['name']) + chr(34) + '><button class=grey>Delete</button></form>'}</td></tr>"
             for s in sounds)
+        vids = list_videos()
+        vrows = "".join(
+            f"<tr><td>{html.escape(x['name'])}</td><td>{x['size']//1048576} MB</td>"
+            f"<td><video controls preload=none src='/video-file/{html.escape(x['name'])}' style='width:220px'></video></td>"
+            f"<td><form method=post action=/videos/delete><input type=hidden name=name value='{html.escape(x['name'])}'><button class=grey>Delete</button></form></td></tr>"
+            for x in vids) or "<tr><td colspan=4><small>No broadcast videos yet.</small></td></tr>"
         body = f"""<div class=card><h3>Alert sounds</h3>
-<p><small>Hijack alerts play: <b>sound → short pause → the alert read aloud</b> (if TTS is on).
-Crawl/overlay alerts mix the sound once over the channel's own audio when the alert starts.
+<p><small>Hijack alerts play in real EAS order: <b>starting tone → short pause → the alert read aloud → ending tone</b>.
+Built-ins include <b>same.wav</b> (the digital SAME header bursts a real encoder sends) and
+<b>eom.wav</b> (the end-of-message sign-off bursts). Crawl/overlay alerts mix the starting
+sound once over the channel's own audio when the alert starts.
 Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own recorded voice note, anything.</small></p>
 <table><tr><th>Sound</th><th>Size</th><th>Preview</th><th></th></tr>{rows}</table>
 <form method=post action=/sounds/upload enctype="multipart/form-data" style="margin-top:14px">
 <input type=file name=file accept=".wav,.mp3,.m4a,.ogg,.flac,.aac" style="width:auto">
 <button>Upload sound</button></form></div>
 <form method=post action=/sounds/assign><div class=card><h3>Which sound for which alert</h3><div class=grid>
-<div><label>Full hijack (warnings, server-down)</label>{sel('snd_hijack', assign.get('hijack',''))}</div>
-<div><label>Crawl alerts</label>{sel('snd_crawl', assign.get('crawl',''))}</div>
-<div><label>Overlay alerts</label>{sel('snd_overlay', assign.get('overlay',''))}</div>
-<div><label>Owner / manual alerts</label>{sel('snd_manual', assign.get('manual',''))}</div>
-<div><label>Test alerts</label>{sel('snd_test', assign.get('test',''))}</div>
+<div><label>Starting tone — full hijack (warnings, server-down)</label>{sel('snd_hijack', assign.get('hijack',''))}</div>
+<div><label>Starting tone — crawl alerts</label>{sel('snd_crawl', assign.get('crawl',''))}</div>
+<div><label>Starting tone — overlay alerts</label>{sel('snd_overlay', assign.get('overlay',''))}</div>
+<div><label>Starting tone — owner / manual alerts</label>{sel('snd_manual', assign.get('manual',''))}</div>
+<div><label>Starting tone — test alerts</label>{sel('snd_test', assign.get('test',''))}</div>
+<div><label>Ending tone — after the spoken message (hijack only)</label>{sel('snd_end', assign.get('end',''))}</div>
 <div><label>Sound volume (0–1)</label><input name=snd_vol type=number step=0.1 min=0 max=1 value="{assign.get('sound_volume',0.9)}"></div>
-<div><label>Max intro length (seconds, longer files are trimmed)</label><input name=snd_max type=number value="{assign.get('max_intro_sec',15)}"></div>
-</div><p><button>Save sound assignments</button></p></div></form>"""
-        self.send_html(body, "Sounds")
+<div><label>Max starting-tone length (seconds, longer files are trimmed)</label><input name=snd_max type=number value="{assign.get('max_intro_sec',15)}"></div>
+</div><p><button>Save sound assignments</button></p></div></form>
+<div class=card><h3>Broadcast videos — your own videos, on every channel</h3>
+<p><small>Upload a video here, then pick it in <a href="/manual" style="color:#8ecbff">Manual alert</a>
+and it takes over every channel exactly like a generated alert page (converted to 1280×720,
+its own audio kept). Good for a recorded announcement, a station ID, anything pre-made.</small></p>
+<table><tr><th>Video</th><th>Size</th><th>Preview</th><th></th></tr>{vrows}</table>
+<form method=post action=/videos/upload enctype="multipart/form-data" style="margin-top:14px">
+<input type=file name=file accept=".mp4,.mkv,.mov,.webm,.m4v" style="width:auto">
+<button>Upload video</button></form></div>"""
+        self.send_html(body, "Sounds & Videos")
 
     def manual_page(self, template_id=""):
         tpl = next((t for t in CFG.get("templates", []) if t.get("id") == template_id), None)
@@ -830,6 +1148,8 @@ Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own reco
         sounds = list_sounds()
         snd_opts = "<option value=''>— use default for this kind —</option>" + "".join(
             f"<option {'selected' if t.get('sound')==s['name'] else ''}>{html.escape(s['name'])}</option>" for s in sounds)
+        vid_opts = "<option value=''>— generated alert page (no video) —</option>" + "".join(
+            f"<option {'selected' if t.get('video')==x['name'] else ''}>{html.escape(x['name'])}</option>" for x in list_videos())
         def selval(name, cur, opts):
             return f"<select name={name}>" + "".join(
                 f"<option {'selected' if o==cur else ''}>{o}</option>" for o in opts) + "</select>"
@@ -843,7 +1163,9 @@ Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own reco
 <div><label>Duration (minutes)</label><input name=minutes type=number value="{t.get('minutes',5)}"></div>
 <div><label>Severity</label>{selval('severity', t.get('severity','Severe'), ['Extreme','Severe','Moderate','Minor'])}</div>
 <div><label>Sound</label><select name=sound>{snd_opts}</select></div>
-<div><label><input type=checkbox name=tts {'checked' if t.get('tts', True) else ''} style="width:auto"> Read it aloud on hijack (TTS)</label></div></div>
+<div><label>Broadcast video (hijack only — replaces the generated page)</label><select name=video>{vid_opts}</select></div>
+<div><label><input type=checkbox name=tts {'checked' if t.get('tts', True) else ''} style="width:auto"> Read it aloud on hijack (TTS)</label></div>
+<div><label><input type=checkbox name=run_once {'checked' if t.get('run_once') else ''} style="width:auto"> Run once — each viewer sees it one full time, then gets their channel back</label></div></div>
 <p><button class=red>Put it on every channel</button></p></div></form>"""
         self.send_html(body, "Manual alert")
 
@@ -877,6 +1199,7 @@ Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own reco
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         mode_key = None; src = None; q = None; alive = True
+        played_key = None  # run-once alerts this viewer has already seen in full
         def reader(s, qq):
             try:
                 while True:
@@ -887,7 +1210,13 @@ Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own reco
             qq.put(None)
         try:
             while alive:
-                cur_key = (effective_mode(), STATE.primary_key)
+                raw = effective_mode()
+                # run-once: this viewer already got the full play of this
+                # alert — give them their programme back until it changes.
+                if (raw == "hijack" and STATE.primary_key == played_key
+                        and STATE.primary and STATE.primary.get("run_once")):
+                    raw = "passthrough"
+                cur_key = (raw, STATE.primary_key)
                 if cur_key != mode_key or src is None:
                     if src: src.close()
                     mode_key = cur_key
@@ -900,6 +1229,8 @@ Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own reco
                 except queue.Empty:
                     continue
                 if chunk is None:  # source ended; loop restarts it (or mode check does)
+                    if mode_key and mode_key[0] == "hijack":
+                        played_key = mode_key[1]  # one full play completed
                     src.close(); src = None; continue
                 try:
                     self.wfile.write(chunk); self.wfile.flush()
@@ -913,6 +1244,8 @@ Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own reco
         u = urlparse(self.path)
         if u.path == "/sounds/upload":
             return self.sound_upload()
+        if u.path == "/videos/upload":
+            return self.video_upload()
         f = self.form()
         def v(k, d=""): return (f.get(k, [d]) or [d])[0].strip()
         if u.path == "/poll":
@@ -929,55 +1262,56 @@ Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own reco
             if not tpl: return self.redirect("/")
             alert = {"event": tpl.get("event", "Alert"), "headline": tpl.get("headline", ""),
                      "description": tpl.get("description", ""), "instruction": tpl.get("instruction", ""),
-                     "severity": tpl.get("severity", "Moderate"), "sender": "Server owner",
-                     "sound": tpl.get("sound"), "tts": bool(tpl.get("tts", True))}
+                     "severity": tpl.get("severity", "Moderate"),
+                     "sender": CFG.get("server_name", "Server owner"),
+                     "sound": tpl.get("sound"), "tts": bool(tpl.get("tts", True)),
+                     "video": tpl.get("video"), "run_once": bool(tpl.get("run_once", False))}
             return self.issue(alert, tpl.get("action", "crawl"),
                               max(1, int(tpl.get("minutes", 5))), source="Template")
         if u.path == "/sounds/assign":
             a = CFG.setdefault("sounds_assign", {})
             a.update({"hijack": v("snd_hijack"), "crawl": v("snd_crawl"),
                       "overlay": v("snd_overlay"), "manual": v("snd_manual"),
-                      "test": v("snd_test"),
+                      "test": v("snd_test"), "end": v("snd_end"),
                       "sound_volume": float(v("snd_vol", "0.9") or 0.9),
                       "max_intro_sec": int(v("snd_max", "15") or 15)})
             save_config(CFG); STATE.note("sound assignments saved")
             return self.redirect("/sounds")
         if u.path == "/sounds/delete":
             p = sound_path(v("name"))
-            if p and os.path.basename(p) not in ("attention.wav", "chime.wav", "beep.wav"):
+            if p and os.path.basename(p) not in BUILTIN_SOUNDS:
                 os.remove(p); STATE.note(f"sound deleted: {v('name')}")
             return self.redirect("/sounds")
+        if u.path == "/videos/delete":
+            p = video_path(v("name"))
+            if p:
+                os.remove(p); STATE.note(f"broadcast video deleted: {v('name')}")
+            return self.redirect("/sounds")
+        if u.path == "/update_check":
+            threading.Thread(target=lambda: check_update(apply=True), daemon=True).start()
+            time.sleep(0.3); return self.redirect("/")
         if u.path in ("/test", "/manual"):
             if u.path == "/test":
                 action = v("action", "crawl")
-                alert = {"event": "Required Weekly Test",
-                         "headline": "This is a test of the Dillards Home Server Emergency Alert System. This is only a test.",
-                         "description": ("The Dillards Home Server has issued a Required Weekly Test for the "
-                                         "following area: Weld County, Colorado. This is a test of the Emergency "
-                                         "Alert System. If this had been an actual emergency, the attention signal "
-                                         "you just heard would have been followed by official information, news, "
-                                         "or instructions. This test is conducted to make sure the alert system "
-                                         "that serves this household is working properly, so that in a real "
-                                         "emergency — severe weather, a public safety warning, or any urgent "
-                                         "message carried on these channels — the alert would reach every "
-                                         "television in the home. No action is required."),
-                         "instruction": ("No action is required. This is only a test. Please do not call "
-                                         "emergency services to ask about this test. If this had been an "
-                                         "actual emergency, this message would have contained instructions "
-                                         "for keeping you and your family safe. This concludes this test of "
-                                         "the Dillards Home Server Emergency Alert System."),
-                         "severity": "Severe", "sender": "Dillards Home Server"}
+                alert = make_test_alert()
                 minutes = 3
             else:
                 action = v("action", "crawl")
                 alert = {"event": v("event", "Emergency Alert"), "headline": v("headline"),
                          "description": v("description"), "instruction": v("instruction"),
-                         "severity": v("severity", "Severe"), "sender": "Home alert (manual)",
-                         "sound": v("sound") or None, "tts": "tts" in f}
+                         "severity": v("severity", "Severe"),
+                         "sender": CFG.get("server_name", "Home alert (manual)"),
+                         "sound": v("sound") or None, "tts": "tts" in f,
+                         "video": v("video") or None, "run_once": "run_once" in f}
                 minutes = max(1, int(v("minutes", "5") or 5))
             return self.issue(alert, action, minutes,
                                 source="Test" if u.path == "/test" else "Manual")
         if u.path == "/settings":
+            CFG["server_name"] = v("server_name") or CFG.get("server_name", "")
+            CFG.setdefault("updates", {}).update({
+                "enabled": "upd_enabled" in f,
+                "channel": v("upd_channel", "stable"),
+                "interval_hours": max(1, int(v("upd_hours", "24") or 24))})
             CFG["threadfin"]["base_url"] = v("threadfin") or CFG["threadfin"]["base_url"]
             CFG["sources"]["poll_interval_sec"] = max(15, int(v("poll", "60") or 60))
             CFG["sources"]["nws_enabled"] = "nws" in f
@@ -997,7 +1331,8 @@ Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own reco
             CFG["presentation"].update({
                 "encoder": v("encoder", "libx264"), "crawl_speed": int(v("crawl_speed", "120") or 120),
                 "crawl_position": v("crawl_position", "bottom"), "bug_text": v("bug_text"),
-                "bug_enabled": "bug" in f, "hijack_tts": "tts" in f})
+                "bug_enabled": "bug" in f, "hijack_tts": "tts" in f,
+                "tts_voice": v("tts_voice", "rms")})
             save_config(CFG)
             with STATE.lock: STATE.channels = {}
             STATE.note("settings saved")
@@ -1015,6 +1350,7 @@ def main():
     ensure_sounds()
     fetch_channels()
     threading.Thread(target=poller_loop, daemon=True).start()
+    threading.Thread(target=updater_loop, daemon=True).start()
     port = int(CFG["server"].get("port", 8090))
     srv = ThreadingHTTPServer((CFG["server"].get("host", "0.0.0.0"), port), Handler)
     print(f"EAS Bridge on http://0.0.0.0:{port}  —  playlist: /playlist.m3u", flush=True)
