@@ -950,11 +950,23 @@ Upload any .wav / .mp3 / .m4a / .ogg — a station sting, a chime, your own reco
         if u.path in ("/test", "/manual"):
             if u.path == "/test":
                 action = v("action", "crawl")
-                alert = {"event": "Emergency Alert Test",
-                         "headline": "This is a test of the home emergency alert system. No action is needed.",
-                         "description": "This is only a test. If this were a real emergency, instructions would appear here.",
-                         "instruction": "No action is needed. This is a test.",
-                         "severity": "Severe", "sender": "EAS Bridge (test)"}
+                alert = {"event": "Required Weekly Test",
+                         "headline": "This is a test of the Dillards Home Server Emergency Alert System. This is only a test.",
+                         "description": ("The Dillards Home Server has issued a Required Weekly Test for the "
+                                         "following area: Weld County, Colorado. This is a test of the Emergency "
+                                         "Alert System. If this had been an actual emergency, the attention signal "
+                                         "you just heard would have been followed by official information, news, "
+                                         "or instructions. This test is conducted to make sure the alert system "
+                                         "that serves this household is working properly, so that in a real "
+                                         "emergency — severe weather, a public safety warning, or any urgent "
+                                         "message carried on these channels — the alert would reach every "
+                                         "television in the home. No action is required."),
+                         "instruction": ("No action is required. This is only a test. Please do not call "
+                                         "emergency services to ask about this test. If this had been an "
+                                         "actual emergency, this message would have contained instructions "
+                                         "for keeping you and your family safe. This concludes this test of "
+                                         "the Dillards Home Server Emergency Alert System."),
+                         "severity": "Severe", "sender": "Dillards Home Server"}
                 minutes = 3
             else:
                 action = v("action", "crawl")
